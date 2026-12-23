@@ -1,0 +1,10 @@
+{
+  "name": "job-calendar",
+  "version": "1.0.0",
+  "description": "Zero-dependency mobile-first Job Calendar for product photographers with native Excel (.xlsx/.csv) & Google Sheets item tracking and view-only/editor links.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  }
+}

@@ -1,0 +1,775 @@
+(() => {
+  'use strict';
+
+  const params = new URLSearchParams(window.location.search);
+  const urlEditToken = params.get('edit') || '';
+  const urlViewToken = params.get('view') || '';
+
+  const MONTH_NAMES = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'
+  ];
+  const SHORT_MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+  // Local today ISO (YYYY-MM-DD)
+  const now = new Date();
+  const TODAY_ISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+  // App state
+  let jobs = [];
+  let role = 'editor';
+  let shareLinks = { viewPath: '', editPath: '' };
+  let viewYear = now.getFullYear();
+  let viewMonth = now.getMonth();
+  let selectedJobId = null;
+  let ongoingVisible = true;
+  function safeGetStorage(k, fallback) {
+    try { return localStorage.getItem(k) || fallback; } catch { return fallback; }
+  }
+  function safeSetStorage(k, v) {
+    try { localStorage.setItem(k, v); } catch {}
+  }
+  let currentTheme = safeGetStorage('jc_theme', 'dark');
+
+  // Editor modal state
+  let editingJobId = null;
+  let edDuration = 3;
+  let edColor = 3;
+  let edMode = 'count';
+
+  // Date helpers (UTC-safe YYYY-MM-DD math)
+  function parseISO(str) {
+    const [y, m, d] = str.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d));
+  }
+  function toISO(date) {
+    const y = date.getUTCFullYear();
+    const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(date.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  function addDays(iso, delta) {
+    const dt = parseISO(iso);
+    dt.setUTCDate(dt.getUTCDate() + delta);
+    return toISO(dt);
+  }
+  function formatRange(startIso, days) {
+    const s = parseISO(startIso);
+    const e = parseISO(addDays(startIso, days - 1));
+    const sm = SHORT_MONTHS[s.getUTCMonth()], sd = s.getUTCDate();
+    const em = SHORT_MONTHS[e.getUTCMonth()], ed = e.getUTCDate();
+    if (days === 1) return `${sm} ${sd}`;
+    if (sm === em) return `${sm} ${sd}–${ed}`;
+    return `${sm} ${sd}–${em} ${ed}`;
+  }
+
+  function apiHeaders() {
+    const h = { 'Content-Type': 'application/json' };
+    if (urlEditToken) h['x-edit-token'] = urlEditToken;
+    if (urlViewToken) h['x-view-token'] = urlViewToken;
+    return h;
+  }
+
+  async function persistJobs() {
+    if (role !== 'editor') return;
+    try {
+      await fetch('/api/jobs', {
+        method: 'PUT',
+        headers: apiHeaders(),
+        body: JSON.stringify({ jobs })
+      });
+    } catch (err) {
+      console.error('Failed to save jobs:', err);
+    }
+  }
+
+  function getJobStats(job) {
+    if (job.mode === 'count') {
+      const total = Math.max(1, Number(job.totalCount) || 1);
+      const ret = Math.min(total, Number(job.counts?.retouched) || 0);
+      const pct = Math.round((ret / total) * 100);
+      return { total, done: ret, pct, label: `${ret}/${total} ${job.unit || 'items'}` };
+    }
+    const items = Array.isArray(job.items) ? job.items : [];
+    const total = items.length;
+    const ret = items.filter(i => i.retouched).length;
+    const pct = total ? Math.round((ret / total) * 100) : 0;
+    return { total, done: ret, pct, label: `${ret}/${total} items` };
+  }
+
+  function isJobActiveToday(job) {
+    const end = addDays(job.startDate, job.days - 1);
+    return TODAY_ISO >= job.startDate && TODAY_ISO <= end;
+  }
+
+  function buildMonthWeeks(year, month) {
+    const first = new Date(Date.UTC(year, month, 1));
+    const startDow = (first.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+    const cur = new Date(first);
+    cur.setUTCDate(first.getUTCDate() - startDow);
+
+    const weeks = [];
+    for (let w = 0; w < 6; w++) {
+      const week = [];
+      let hasCurrentMonth = false;
+      for (let d = 0; d < 7; d++) {
+        const iso = toISO(cur);
+        const inMonth = cur.getUTCMonth() === month;
+        if (inMonth) hasCurrentMonth = true;
+        week.push({ iso, day: cur.getUTCDate(), out: !inMonth, today: iso === TODAY_ISO });
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+      if (w < 5 || hasCurrentMonth) weeks.push(week);
+    }
+    return weeks;
+  }
+
+  // =========================================================================
+  // RENDERING
+  // =========================================================================
+  function renderHeader() {
+    document.body.dataset.theme = currentTheme;
+    document.getElementById('btn-toggle-theme').textContent = currentTheme === 'dark' ? '☀' : '☾';
+    document.getElementById('active-jobs-count').textContent = jobs.length;
+
+    const ongBtn = document.getElementById('btn-toggle-ongoing');
+    ongBtn.classList.toggle('is-active', ongoingVisible);
+    document.getElementById('ongoing-state-txt').textContent = ongoingVisible ? 'ON' : 'OFF';
+
+    const isEditor = role === 'editor';
+    document.querySelectorAll('.editor-only').forEach(el => el.classList.toggle('hidden', !isEditor));
+    document.getElementById('viewer-badge').classList.toggle('hidden', isEditor);
+  }
+
+  function renderCalendar() {
+    document.getElementById('cal-month-title').textContent = `${MONTH_NAMES[viewMonth]} ${viewYear}`;
+    const weeks = buildMonthWeeks(viewYear, viewMonth);
+    const container = document.getElementById('cal-weeks');
+    container.innerHTML = '';
+    const isEditor = role === 'editor';
+
+    weeks.forEach(week => {
+      const wStart = week[0].iso;
+      const wEnd = week[6].iso;
+
+      const segments = [];
+      jobs.forEach(job => {
+        const jStart = job.startDate;
+        const jEnd = addDays(job.startDate, job.days - 1);
+        if (jEnd >= wStart && jStart <= wEnd) {
+          const segStart = jStart > wStart ? jStart : wStart;
+          const segEnd = jEnd < wEnd ? jEnd : wEnd;
+          const colStart = week.findIndex(c => c.iso === segStart) + 1;
+          const colEnd = week.findIndex(c => c.iso === segEnd) + 1;
+          if (colStart > 0 && colEnd >= colStart) {
+            segments.push({
+              job,
+              colStart,
+              span: colEnd - colStart + 1,
+              isStart: segStart === jStart
+            });
+          }
+        }
+      });
+
+      const weekEl = document.createElement('div');
+      weekEl.className = 'cal-week';
+      const rowHeight = segments.length > 1 ? 74 : 54;
+
+      const cells = document.createElement('div');
+      cells.className = 'cal-cells';
+      cells.style.height = `${rowHeight}px`;
+
+      week.forEach(cell => {
+        const cellEl = document.createElement('div');
+        cellEl.className = `cal-cell${isEditor ? ' is-clickable' : ''}`;
+        const num = document.createElement('span');
+        num.className = `day-num${cell.today ? ' is-today' : ''}${cell.out ? ' is-out' : ''}`;
+        num.textContent = cell.day;
+        cellEl.appendChild(num);
+        if (isEditor) {
+          cellEl.addEventListener('click', () => openJobEditor(null, cell.iso));
+        }
+        cells.appendChild(cellEl);
+      });
+      weekEl.appendChild(cells);
+
+      if (segments.length > 0) {
+        const barsEl = document.createElement('div');
+        barsEl.className = 'cal-bars';
+        segments.forEach(seg => {
+          const j = seg.job;
+          const s = getJobStats(j);
+          const barRow = document.createElement('div');
+          barRow.className = 'cal-bar-row';
+
+          const btn = document.createElement('button');
+          btn.style.gridColumn = `${seg.colStart} / span ${seg.span}`;
+          btn.className = `job-bar j-color-${j.colorIdx}${j.id === selectedJobId ? ' is-selected' : ''}`;
+          btn.innerHTML = `
+            <span class="job-bar-title">${seg.isStart ? escapeHtml(j.title) : '↳ ' + escapeHtml(j.title)}</span>
+            <span class="job-bar-meta">${j.days}d · ${s.done}/${s.total}</span>
+          `;
+          btn.addEventListener('click', e => {
+            e.stopPropagation();
+            selectedJobId = j.id;
+            renderAll();
+          });
+          barRow.appendChild(btn);
+          barsEl.appendChild(barRow);
+        });
+        weekEl.appendChild(barsEl);
+      }
+
+      container.appendChild(weekEl);
+    });
+  }
+
+  function renderOngoing() {
+    const section = document.getElementById('ongoing-section');
+    section.classList.toggle('hidden', !ongoingVisible);
+    if (!ongoingVisible) return;
+
+    const featured = jobs
+      .filter(j => isJobActiveToday(j) || j.status === 'Ongoing' || j.status === 'Next Up')
+      .sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+    const wrap = document.getElementById('ongoing-wrap');
+    wrap.innerHTML = '';
+
+    if (featured.length === 0) {
+      wrap.innerHTML = `
+        <div class="glass-card ongoing-card">
+          <div class="ongoing-info">
+            <span class="ongoing-eyebrow">All Caught Up</span>
+            <span class="ongoing-title">No ongoing or upcoming jobs</span>
+            <span class="ongoing-meta">Tap + on the calendar to schedule a shoot.</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const r = 24;
+    const circ = 2 * Math.PI * r;
+
+    featured.forEach(job => {
+      const s = getJobStats(job);
+      const offset = circ * (1 - s.pct / 100);
+      const eyebrow = isJobActiveToday(job) ? 'Ongoing Now' : job.status;
+
+      const card = document.createElement('button');
+      card.className = `glass-card ongoing-card${featured.length > 1 ? ' is-multi' : ''}`;
+      card.innerHTML = `
+        <div class="ring-box">
+          <svg class="ring-svg" viewBox="0 0 58 58">
+            <circle class="ring-track" cx="29" cy="29" r="${r}" />
+            <circle class="ring-fill" cx="29" cy="29" r="${r}" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" />
+          </svg>
+          <span class="ring-pct">${s.pct}%</span>
+        </div>
+        <div class="ongoing-info">
+          <span class="ongoing-eyebrow">
+            <span class="active-dot" style="background:var(--j${job.colorIdx}-bar); box-shadow:none;"></span>
+            ${escapeHtml(eyebrow)}
+          </span>
+          <span class="ongoing-title">${escapeHtml(job.title)}</span>
+          <span class="ongoing-meta">${formatRange(job.startDate, job.days)} · ${job.days} days · ${s.label} retouched</span>
+        </div>
+      `;
+      card.addEventListener('click', () => {
+        selectedJobId = job.id;
+        const dt = parseISO(job.startDate);
+        viewYear = dt.getUTCFullYear();
+        viewMonth = dt.getUTCMonth();
+        renderAll();
+      });
+      wrap.appendChild(card);
+    });
+  }
+
+  function renderTrackingSheet() {
+    const job = jobs.find(j => j.id === selectedJobId) || jobs[0];
+    const body = document.getElementById('sheet-body');
+    if (!job) {
+      document.getElementById('sheet-title').textContent = 'No jobs yet';
+      body.innerHTML = `<div style="padding:14px 12px; font-size:12.5px; color:var(--muted);">Tap + to create your first job.</div>`;
+      return;
+    }
+
+    selectedJobId = job.id;
+    const isEditor = role === 'editor';
+    const s = getJobStats(job);
+
+    document.getElementById('sheet-dot').style.background = `var(--j${job.colorIdx}-bar)`;
+    document.getElementById('sheet-title').textContent = job.title;
+    document.getElementById('sheet-days').textContent = `${job.days}d`;
+    body.innerHTML = '';
+
+    if (job.mode === 'count') {
+      // SIMPLE COUNT / PAX MODE (3 stages: Received, Shot, Retouched)
+      const sub = document.createElement('div');
+      sub.className = 'sheet-subbar';
+      sub.innerHTML = `<span>${formatRange(job.startDate, job.days)} · ${s.label} retouched</span><span>Count (${escapeHtml(job.unit || 'items')})</span>`;
+      body.appendChild(sub);
+
+      const stages = [
+        ['received', 'Received'],
+        ['shot', 'Shot'],
+        ['retouched', 'Retouched']
+      ];
+      stages.forEach(([key, label]) => {
+        const total = Math.max(1, Number(job.totalCount) || 1);
+        const val = Math.min(total, Number(job.counts?.[key]) || 0);
+        const pct = Math.round((val / total) * 100);
+        const row = document.createElement('div');
+        row.className = 'count-row';
+        row.innerHTML = `
+          <span class="count-label">${label}</span>
+          <div class="count-bar-bg">
+            <div class="count-bar-fill" style="width:${pct}%; background:var(--j${job.colorIdx}-bar);"></div>
+          </div>
+          <div class="count-stepper">
+            ${isEditor ? `<button class="count-btn" data-k="${key}" data-d="-1" aria-label="Decrease ${label}">−</button>` : ''}
+            <span class="count-val">${val}/${total} ${escapeHtml(job.unit || 'items')}</span>
+            ${isEditor ? `<button class="count-btn" data-k="${key}" data-d="1" aria-label="Increase ${label}">+</button>` : ''}
+          </div>
+        `;
+        body.appendChild(row);
+      });
+
+      if (isEditor) {
+        body.querySelectorAll('.count-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const k = btn.dataset.k;
+            const d = Number(btn.dataset.d);
+            job.counts = job.counts || { received: 0, shot: 0, retouched: 0 };
+            job.counts[k] = Math.max(0, Math.min(job.totalCount, (job.counts[k] || 0) + d));
+            renderAll();
+            persistJobs();
+          });
+        });
+      }
+    } else {
+      // DETAILED SHEET MODE (3 stages: Rec, Sht, Ret)
+      const sub = document.createElement('div');
+      sub.className = 'sheet-subbar';
+      sub.innerHTML = `
+        <span>SKU / Item</span>
+        <div class="stage-cols-head"><span>Rec</span><span>Sht</span><span>Ret</span></div>
+      `;
+      body.appendChild(sub);
+
+      const rowsWrap = document.createElement('div');
+      rowsWrap.className = 'item-rows';
+      const items = Array.isArray(job.items) ? job.items : [];
+
+      items.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+
+        const left = document.createElement('div');
+        left.className = 'item-left';
+        left.innerHTML = `<span class="item-sku">${escapeHtml(item.sku)}</span><span class="item-name">${escapeHtml(item.name)}</span>`;
+
+        const right = document.createElement('div');
+        right.className = 'stage-btns';
+
+        [
+          ['received', 'is-rec', 'Received'],
+          ['shot', 'is-sht', 'Shot'],
+          ['retouched', 'is-ret', 'Retouched']
+        ].forEach(([field, activeCls, title]) => {
+          const on = Boolean(item[field]);
+          const btn = document.createElement('button');
+          btn.className = `stage-btn${on ? ' ' + activeCls : ''}${isEditor ? '' : ' is-readonly'}`;
+          btn.innerHTML = on
+            ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.8" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            : '·';
+          btn.title = `${title}: ${on ? 'Done' : 'Pending'}`;
+          if (isEditor) {
+            btn.addEventListener('click', () => {
+              item[field] = !item[field];
+              renderAll();
+              persistJobs();
+            });
+          }
+          right.appendChild(btn);
+        });
+
+        row.appendChild(left);
+        row.appendChild(right);
+        rowsWrap.appendChild(row);
+      });
+      body.appendChild(rowsWrap);
+
+      if (isEditor) {
+        const addWrap = document.createElement('div');
+        addWrap.className = 'quick-add-wrap';
+        addWrap.innerHTML = `
+          <input id="quick-item-input" class="quick-add-input" type="text" placeholder="+ Quick add item..." />
+          <button id="btn-quick-add" class="quick-add-btn">Add</button>
+        `;
+        body.appendChild(addWrap);
+
+        const doAdd = () => {
+          const inp = document.getElementById('quick-item-input');
+          const val = inp.value.trim();
+          if (!val) return;
+          job.items = job.items || [];
+          const num = String(job.items.length + 1).padStart(2, '0');
+          job.items.push({ sku: `IT${num}`, name: val, received: true, shot: false, retouched: false });
+          renderAll();
+          persistJobs();
+        };
+        document.getElementById('btn-quick-add').addEventListener('click', doAdd);
+        document.getElementById('quick-item-input').addEventListener('keydown', e => {
+          if (e.key === 'Enter') doAdd();
+        });
+      }
+    }
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderCalendar();
+    renderOngoing();
+    renderTrackingSheet();
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // =========================================================================
+  // CREATE / EDIT JOB MODAL
+  // =========================================================================
+  const modalEditor = document.getElementById('modal-editor');
+
+  function renderEditorUI() {
+    document.getElementById('ed-dur-val').textContent = `${edDuration}d`;
+
+    const dots = document.getElementById('ed-colors');
+    dots.innerHTML = '';
+    [1, 2, 3, 4, 5].forEach(c => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `color-dot-btn${edColor === c ? ' is-active' : ''}`;
+      b.style.background = `var(--j${c}-bar)`;
+      b.addEventListener('click', () => { edColor = c; renderEditorUI(); });
+      dots.appendChild(b);
+    });
+
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.mode === edMode);
+    });
+    document.getElementById('ed-count-fields').classList.toggle('hidden', edMode !== 'count');
+  }
+
+  function openJobEditor(jobId = null, defaultDate = TODAY_ISO) {
+    if (role !== 'editor') return;
+    editingJobId = jobId;
+    const existing = jobId ? jobs.find(j => j.id === jobId) : null;
+
+    document.getElementById('editor-heading').textContent = existing ? 'Edit / Extend Job' : 'Create New Job';
+    document.getElementById('ed-title').value = existing ? existing.title : '';
+    document.getElementById('ed-start').value = existing ? existing.startDate : defaultDate;
+    document.getElementById('ed-status').value = existing ? existing.status : 'Next Up';
+    edDuration = existing ? existing.days : 2;
+    edColor = existing ? existing.colorIdx : 2;
+    edMode = existing ? existing.mode : 'count';
+    document.getElementById('ed-total').value = existing ? (existing.totalCount || 20) : 20;
+    document.getElementById('ed-unit').value = existing ? (existing.unit || 'pax') : 'pax';
+    document.getElementById('btn-delete-job').classList.toggle('hidden', !existing);
+
+    renderEditorUI();
+    modalEditor.classList.add('is-open');
+    setTimeout(() => document.getElementById('ed-title').focus(), 50);
+  }
+
+  function closeJobEditor() {
+    modalEditor.classList.remove('is-open');
+  }
+
+  document.getElementById('btn-create-job').addEventListener('click', () => openJobEditor(null, TODAY_ISO));
+  document.getElementById('btn-edit-job').addEventListener('click', () => openJobEditor(selectedJobId));
+  document.getElementById('btn-close-editor').addEventListener('click', closeJobEditor);
+  modalEditor.addEventListener('click', e => { if (e.target === modalEditor) closeJobEditor(); });
+
+  document.getElementById('ed-dur-minus').addEventListener('click', () => { edDuration = Math.max(1, edDuration - 1); renderEditorUI(); });
+  document.getElementById('ed-dur-plus').addEventListener('click', () => { edDuration = Math.min(31, edDuration + 1); renderEditorUI(); });
+  document.querySelectorAll('.mode-btn').forEach(btn => btn.addEventListener('click', () => { edMode = btn.dataset.mode; renderEditorUI(); }));
+
+  document.getElementById('btn-save-job').addEventListener('click', () => {
+    const title = document.getElementById('ed-title').value.trim() || 'Untitled Shoot';
+    const startDate = document.getElementById('ed-start').value || TODAY_ISO;
+    const status = document.getElementById('ed-status').value;
+    const totalCount = Math.max(1, Number(document.getElementById('ed-total').value) || 10);
+    const unit = document.getElementById('ed-unit').value;
+
+    if (editingJobId) {
+      const job = jobs.find(j => j.id === editingJobId);
+      if (job) {
+        job.title = title;
+        job.startDate = startDate;
+        job.days = edDuration;
+        job.status = status;
+        job.colorIdx = edColor;
+        job.mode = edMode;
+        job.totalCount = totalCount;
+        job.unit = unit;
+        if (edMode === 'detailed' && (!job.items || job.items.length === 0)) {
+          job.items = [{ sku: 'IT01', name: 'First Item', received: true, shot: false, retouched: false }];
+        }
+      }
+    } else {
+      const newId = 'j' + Date.now();
+      jobs.push({
+        id: newId,
+        colorIdx: edColor,
+        title,
+        status,
+        startDate,
+        days: edDuration,
+        mode: edMode,
+        unit,
+        totalCount,
+        counts: { received: 0, shot: 0, retouched: 0 },
+        items: edMode === 'detailed'
+          ? [{ sku: 'IT01', name: 'First Item', received: true, shot: false, retouched: false }]
+          : []
+      });
+      selectedJobId = newId;
+      const dt = parseISO(startDate);
+      viewYear = dt.getUTCFullYear();
+      viewMonth = dt.getUTCMonth();
+    }
+
+    closeJobEditor();
+    renderAll();
+    persistJobs();
+  });
+
+  document.getElementById('btn-delete-job').addEventListener('click', () => {
+    if (!editingJobId) return;
+    jobs = jobs.filter(j => j.id !== editingJobId);
+    selectedJobId = jobs[0]?.id || null;
+    closeJobEditor();
+    renderAll();
+    persistJobs();
+  });
+
+  document.getElementById('btn-extend-day').addEventListener('click', () => {
+    const job = jobs.find(j => j.id === selectedJobId);
+    if (job && job.days < 31) {
+      job.days += 1;
+      renderAll();
+      persistJobs();
+    }
+  });
+  document.getElementById('btn-shrink-day').addEventListener('click', () => {
+    const job = jobs.find(j => j.id === selectedJobId);
+    if (job && job.days > 1) {
+      job.days -= 1;
+      renderAll();
+      persistJobs();
+    }
+  });
+
+  // =========================================================================
+  // EXCEL / CSV UPLOAD & GOOGLE SHEET SYNC MODAL
+  // =========================================================================
+  const modalSheet = document.getElementById('modal-sheet');
+  const sheetToast = document.getElementById('sheet-toast');
+
+  function showSheetToast(msg) {
+    sheetToast.textContent = msg;
+    sheetToast.classList.remove('hidden');
+  }
+
+  function openSheetModal() {
+    if (role !== 'editor') return;
+    const sel = document.getElementById('sheet-target');
+    sel.innerHTML = '';
+    jobs.forEach(j => {
+      const opt = document.createElement('option');
+      opt.value = j.id;
+      opt.textContent = `Into job: ${j.title}`;
+      if (j.id === selectedJobId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    const newOpt = document.createElement('option');
+    newOpt.value = '__new__';
+    newOpt.textContent = '+ Create new job from this sheet';
+    sel.appendChild(newOpt);
+
+    sheetToast.classList.add('hidden');
+    document.getElementById('mobile-file-input').value = '';
+    document.getElementById('file-picked-label').textContent = 'Auto-detects SKU, Item, Received, Shot, Retouched';
+    modalSheet.classList.add('is-open');
+  }
+
+  function closeSheetModal() {
+    modalSheet.classList.remove('is-open');
+  }
+
+  function applyImportedItems(items, suggestedTitle) {
+    const target = document.getElementById('sheet-target').value;
+    if (target === '__new__') {
+      const newId = 'j' + Date.now();
+      jobs.push({
+        id: newId,
+        colorIdx: (jobs.length % 5) + 1,
+        title: suggestedTitle || 'Imported Sheet',
+        status: 'Ongoing',
+        startDate: TODAY_ISO,
+        days: 3,
+        mode: 'detailed',
+        unit: 'items',
+        totalCount: items.length,
+        counts: { received: 0, shot: 0, retouched: 0 },
+        items
+      });
+      selectedJobId = newId;
+    } else {
+      const job = jobs.find(j => j.id === target);
+      if (job) {
+        job.mode = 'detailed';
+        job.items = items;
+        selectedJobId = job.id;
+      }
+    }
+    renderAll();
+    persistJobs();
+    showSheetToast(`Imported ${items.length} items!`);
+    setTimeout(closeSheetModal, 750);
+  }
+
+  document.getElementById('btn-open-sheet').addEventListener('click', openSheetModal);
+  document.getElementById('btn-close-sheet').addEventListener('click', closeSheetModal);
+  modalSheet.addEventListener('click', e => { if (e.target === modalSheet) closeSheetModal(); });
+
+  document.getElementById('mobile-file-input').addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    document.getElementById('file-picked-label').textContent = `Uploading ${file.name}...`;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const base64 = String(reader.result).split(',')[1] || '';
+        const res = await fetch('/api/upload-sheet', {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({ filename: file.name, base64 })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed');
+        applyImportedItems(data.items, data.suggestedTitle);
+      } catch (err) {
+        showSheetToast(err.message);
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  document.getElementById('btn-sync-gsheet').addEventListener('click', async () => {
+    const url = document.getElementById('gsheet-url').value.trim();
+    if (!url) return showSheetToast('Paste a Google Sheet URL first.');
+    showSheetToast('Syncing Google Sheet...');
+    try {
+      const res = await fetch('/api/sync-gsheet', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ url })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Sync failed');
+      applyImportedItems(data.items, data.suggestedTitle);
+    } catch (err) {
+      showSheetToast(err.message);
+    }
+  });
+
+  // =========================================================================
+  // SHARE LINKS MODAL (Colleague View-Only + Private Editor Link)
+  // =========================================================================
+  const modalShare = document.getElementById('modal-share');
+  const shareToast = document.getElementById('share-toast');
+
+  document.getElementById('btn-open-share').addEventListener('click', () => {
+    const origin = window.location.origin;
+    document.getElementById('share-view-url').value = origin + (shareLinks.viewPath || '');
+    document.getElementById('share-edit-url').value = origin + (shareLinks.editPath || '');
+    shareToast.classList.add('hidden');
+    modalShare.classList.add('is-open');
+  });
+  document.getElementById('btn-close-share').addEventListener('click', () => modalShare.classList.remove('is-open'));
+  modalShare.addEventListener('click', e => { if (e.target === modalShare) modalShare.classList.remove('is-open'); });
+
+  async function copyInput(id) {
+    const inp = document.getElementById(id);
+    try {
+      await navigator.clipboard.writeText(inp.value);
+    } catch {
+      inp.select();
+      document.execCommand('copy');
+    }
+    shareToast.classList.remove('hidden');
+    setTimeout(() => shareToast.classList.add('hidden'), 1800);
+  }
+  document.getElementById('btn-copy-view').addEventListener('click', () => copyInput('share-view-url'));
+  document.getElementById('btn-copy-edit').addEventListener('click', () => copyInput('share-edit-url'));
+
+  // =========================================================================
+  // NAVIGATION & THEME CONTROLS
+  // =========================================================================
+  document.getElementById('btn-prev-month').addEventListener('click', () => {
+    viewMonth--;
+    if (viewMonth < 0) { viewMonth = 11; viewYear--; }
+    renderCalendar();
+  });
+  document.getElementById('btn-next-month').addEventListener('click', () => {
+    viewMonth++;
+    if (viewMonth > 11) { viewMonth = 0; viewYear++; }
+    renderCalendar();
+  });
+  document.getElementById('btn-today').addEventListener('click', () => {
+    viewYear = now.getFullYear();
+    viewMonth = now.getMonth();
+    renderCalendar();
+  });
+  document.getElementById('btn-toggle-ongoing').addEventListener('click', () => {
+    ongoingVisible = !ongoingVisible;
+    renderHeader();
+    renderOngoing();
+  });
+  document.getElementById('btn-toggle-theme').addEventListener('click', () => {
+    currentTheme = currentTheme === 'dark' ? 'light' : 'dark';
+    safeSetStorage('jc_theme', currentTheme);
+    renderHeader();
+  });
+
+  // =========================================================================
+  // BOOTSTRAP
+  // =========================================================================
+  async function init() {
+    try {
+      const res = await fetch('/api/state', { headers: apiHeaders() });
+      const data = await res.json();
+      jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      role = data.role || 'viewer';
+      shareLinks = data.shareLinks || {};
+      const active = jobs.find(isJobActiveToday) || jobs.find(j => j.status === 'Ongoing') || jobs[0];
+      selectedJobId = active ? active.id : null;
+      renderAll();
+    } catch (err) {
+      console.error('Failed to load Job Calendar state:', err);
+    }
+  }
+
+  init();
+})();

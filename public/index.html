@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="Job Calendar — mobile-first peak-season studio calendar for product photographers with Excel and Google Sheets item progress tracking." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Job Calendar — Peak Season Studio Tracker</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-theme="dark">
+  <!-- Shared SVG gradient definition for the circular Ongoing ring -->
+  <svg width="0" height="0" style="position:absolute">
+    <defs>
+      <linearGradient id="blueRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#60A5FA" />
+        <stop offset="100%" stop-color="#2DD4BF" />
+      </linearGradient>
+    </defs>
+  </svg>
+
+  <main class="app-shell">
+    <!-- TOP HEADER (All controls on one single page) -->
+    <header class="top-header">
+      <div class="brand-col">
+        <h1 class="app-title">Job Calendar</h1>
+        <div class="active-jobs-pill">
+          <span class="active-dot"></span>
+          <span><span id="active-jobs-count">0</span> Active Jobs</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-open-sheet" class="pill-btn editor-only" title="Upload Excel/CSV or sync Google Sheet">Sheet</button>
+        <button id="btn-toggle-ongoing" class="pill-btn is-active" title="Show or hide Ongoing card">
+          Ongoing <span id="ongoing-state-txt">ON</span>
+        </button>
+        <button id="btn-open-share" class="pill-btn icon-pill-btn editor-only" title="Copy Colleague View-Only & Editor Links" aria-label="Share links">↗</button>
+        <button id="btn-toggle-theme" class="pill-btn icon-pill-btn" title="Switch Night / White Theme" aria-label="Toggle theme">☀</button>
+        <span id="viewer-badge" class="view-badge hidden">View Only</span>
+      </div>
+    </header>
+
+    <!-- FULL-MONTH HOLLOW CALENDAR -->
+    <section class="cal-hollow" aria-label="Monthly Job Calendar">
+      <div class="cal-toolbar">
+        <div class="month-nav">
+          <h2 id="cal-month-title" class="month-title">December 2026</h2>
+          <button id="btn-prev-month" class="nav-arrow" aria-label="Previous month">‹</button>
+          <button id="btn-next-month" class="nav-arrow" aria-label="Next month">›</button>
+          <button id="btn-today" class="today-btn">Today</button>
+        </div>
+        <button id="btn-create-job" class="create-job-btn editor-only" title="Create new job" aria-label="Create new job">+</button>
+      </div>
+
+      <div class="cal-weekdays" aria-hidden="true">
+        <div>M</div><div>T</div><div>W</div><div>T</div><div>F</div><div>S</div><div>S</div>
+      </div>
+
+      <div id="cal-weeks" class="cal-weeks"></div>
+    </section>
+
+    <!-- ONGOING NOW HIGHLIGHT CARD (Toggleable ON/OFF) -->
+    <section id="ongoing-section" aria-label="Ongoing and Upcoming Jobs">
+      <div id="ongoing-wrap" class="ongoing-wrap"></div>
+    </section>
+
+    <!-- COMPACT SINGLE-LINE TRACKING SHEET (Detailed SKU & Simple Count/Pax) -->
+    <section class="glass-card" aria-label="Selected Job Tracking Sheet">
+      <div class="sheet-header">
+        <div class="sheet-title-wrap">
+          <span id="sheet-dot" class="sheet-dot"></span>
+          <h3 id="sheet-title" class="sheet-title">Select a job</h3>
+        </div>
+        <div class="sheet-controls editor-only">
+          <div class="day-stepper">
+            <button id="btn-shrink-day" title="Shorten by 1 day" aria-label="Shorten duration">−</button>
+            <span id="sheet-days">4d</span>
+            <button id="btn-extend-day" title="Extend by 1 day" aria-label="Extend duration">+</button>
+          </div>
+          <button id="btn-edit-job" class="mini-pill">Edit</button>
+        </div>
+      </div>
+
+      <div id="sheet-body"></div>
+    </section>
+  </main>
+
+  <!-- ======================================================================
+       MODAL 1: CREATE / EDIT JOB
+       ====================================================================== -->
+  <div id="modal-editor" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editor-heading">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h3 id="editor-heading" class="modal-title">Create New Job</h3>
+        <button id="btn-close-editor" class="modal-close">Cancel</button>
+      </div>
+
+      <div class="field">
+        <label for="ed-title">Job Title</label>
+        <input id="ed-title" type="text" placeholder="e.g. Holiday Skincare Set" />
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="ed-start">Start Date</label>
+          <input id="ed-start" type="date" />
+        </div>
+        <div class="field">
+          <label>Duration (Days)</label>
+          <div class="day-stepper" style="height:36px; width:100%; justify-content:space-between; padding:0 4px;">
+            <button type="button" id="ed-dur-minus" style="width:34px;">−</button>
+            <span id="ed-dur-val">3d</span>
+            <button type="button" id="ed-dur-plus" style="width:34px;">+</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="ed-status">Status</label>
+          <select id="ed-status">
+            <option value="Ongoing">Ongoing</option>
+            <option value="Next Up">Next Up</option>
+            <option value="Done">Done</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Color Tag</label>
+          <div id="ed-colors" class="color-dots"></div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Item Tracking Mode</label>
+        <div class="mode-toggle">
+          <button type="button" data-mode="count" class="mode-btn">Simple Count / Pax</button>
+          <button type="button" data-mode="detailed" class="mode-btn">Detailed Sheet Items</button>
+        </div>
+      </div>
+
+      <div id="ed-count-fields" class="field-grid">
+        <div class="field">
+          <label for="ed-total">Total Count</label>
+          <input id="ed-total" type="number" min="1" max="9999" value="20" />
+        </div>
+        <div class="field">
+          <label for="ed-unit">Unit</label>
+          <select id="ed-unit">
+            <option value="items">items</option>
+            <option value="pax">pax</option>
+            <option value="shots">shots</option>
+            <option value="looks">looks</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-delete-job" class="btn-danger hidden">Delete</button>
+        <div style="flex:1"></div>
+        <button id="btn-save-job" class="btn-primary">Save Job</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 2: EXCEL / CSV FILE UPLOAD & GOOGLE SHEET SYNC
+       ====================================================================== -->
+  <div id="modal-sheet" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheet-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h3 id="sheet-modal-title" class="modal-title">Feed Excel / Google Sheet</h3>
+        <button id="btn-close-sheet" class="modal-close">Close</button>
+      </div>
+
+      <div class="field">
+        <label for="sheet-target">Import items into</label>
+        <select id="sheet-target"></select>
+      </div>
+
+      <div class="field">
+        <label>Upload from Mobile / Device (.xlsx, .xls, .csv)</label>
+        <label for="mobile-file-input" class="upload-dropzone">
+          <strong style="font-size:13px;">Tap to choose Excel or CSV file</strong>
+          <span id="file-picked-label" style="font-size:11.5px; color:var(--muted);">Auto-detects SKU, Item, Received, Shot, Retouched</span>
+        </label>
+        <input id="mobile-file-input" type="file" accept=".xlsx,.xls,.csv,.tsv,.txt" class="hidden" />
+      </div>
+
+      <div class="field">
+        <label for="gsheet-url">Or sync a Google Sheet URL</label>
+        <div class="link-box">
+          <input id="gsheet-url" type="url" placeholder="https://docs.google.com/spreadsheets/d/..." />
+          <button id="btn-sync-gsheet" class="btn-primary" style="height:36px; padding:0 14px;">Sync</button>
+        </div>
+      </div>
+
+      <div id="sheet-toast" class="toast-msg hidden"></div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 3: COLLEAGUE VIEW-ONLY & EDITOR SHARE LINKS
+       ====================================================================== -->
+  <div id="modal-share" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h3 id="share-modal-title" class="modal-title">Share &amp; Bookmark Links</h3>
+        <button id="btn-close-share" class="modal-close">Close</button>
+      </div>
+
+      <div class="field">
+        <label>Colleague Link (View-Only · No login needed)</label>
+        <div class="link-box">
+          <input id="share-view-url" type="text" readonly />
+          <button id="btn-copy-view" class="mini-pill" style="height:36px;">Copy</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Your Private Editor Link (Bookmark on your phone)</label>
+        <div class="link-box">
+          <input id="share-edit-url" type="text" readonly />
+          <button id="btn-copy-edit" class="mini-pill" style="height:36px;">Copy</button>
+        </div>
+      </div>
+
+      <div id="share-toast" class="toast-msg hidden">Copied to clipboard!</div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
