@@ -121,6 +121,15 @@
     return { total, done: ret, pct, label: `${ret}/${total} items` };
   }
 
+  function syncAutoDone(job) {
+    const s = getJobStats(job);
+    if (s.total > 0 && s.done >= s.total) {
+      job.status = 'Done';
+    } else if (s.done < s.total && job.status === 'Done') {
+      job.status = 'Ongoing';
+    }
+  }
+
   function isJobActiveToday(job) {
     const dates = getJobWorkingDates(job.startDate, job.days, Boolean(job.includeWeekends));
     if (dates.length === 0) return false;
@@ -155,7 +164,8 @@
   function renderHeader() {
     document.body.dataset.theme = currentTheme;
     document.getElementById('btn-toggle-theme').textContent = currentTheme === 'dark' ? '☀' : '☾';
-    document.getElementById('active-jobs-count').textContent = jobs.length;
+    const activeCount = jobs.filter(j => j.status !== 'Done').length;
+    document.getElementById('active-jobs-count').textContent = activeCount;
 
     const ongBtn = document.getElementById('btn-toggle-ongoing');
     ongBtn.classList.toggle('is-active', ongoingVisible);
@@ -205,7 +215,7 @@
 
       const weekEl = document.createElement('div');
       weekEl.className = 'cal-week';
-      const rowHeight = jobRows.length > 1 ? 74 : 54;
+      const rowHeight = jobRows.length <= 1 ? 54 : 34 + jobRows.length * 22;
 
       const cells = document.createElement('div');
       cells.className = 'cal-cells';
@@ -381,7 +391,7 @@
         const row = document.createElement('div');
         row.className = 'count-row';
         row.innerHTML = `
-          <span class="count-label">${label}</span>
+          <span class="count-label${isEditor ? ' is-bulk' : ''}" data-bulk-k="${key}" title="${isEditor ? `Tap to toggle all ${label}` : ''}">${label}</span>
           <div class="count-bar-bg">
             <div class="count-bar-fill" style="width:${pct}%; background:var(--j${job.colorIdx}-bar);"></div>
           </div>
@@ -401,24 +411,56 @@
             const d = Number(btn.dataset.d);
             job.counts = job.counts || { received: 0, shot: 0, retouched: 0 };
             job.counts[k] = Math.max(0, Math.min(job.totalCount, (job.counts[k] || 0) + d));
+            syncAutoDone(job);
+            renderAll();
+            persistJobs();
+          });
+        });
+        body.querySelectorAll('.count-label.is-bulk').forEach(lbl => {
+          lbl.addEventListener('click', () => {
+            const k = lbl.dataset.bulkK;
+            const total = Math.max(1, Number(job.totalCount) || 1);
+            job.counts = job.counts || { received: 0, shot: 0, retouched: 0 };
+            job.counts[k] = (job.counts[k] || 0) >= total ? 0 : total;
+            syncAutoDone(job);
             renderAll();
             persistJobs();
           });
         });
       }
     } else {
-      // DETAILED SHEET MODE (3 stages: Rec, Sht, Ret)
+      // DETAILED SHEET MODE (3 stages: Rec, Sht, Ret — tap column headers for 1-tap bulk toggle)
       const sub = document.createElement('div');
       sub.className = 'sheet-subbar';
-      sub.innerHTML = `
-        <span>SKU / Item</span>
-        <div class="stage-cols-head"><span>Rec</span><span>Sht</span><span>Ret</span></div>
-      `;
+      sub.innerHTML = isEditor
+        ? `<span>SKU / Item</span>
+           <div class="stage-cols-head">
+             <button type="button" class="stage-col-btn" data-col="received" title="Toggle all Received">Rec</button>
+             <button type="button" class="stage-col-btn" data-col="shot" title="Toggle all Shot">Sht</button>
+             <button type="button" class="stage-col-btn" data-col="retouched" title="Toggle all Retouched">Ret</button>
+           </div>`
+        : `<span>SKU / Item</span>
+           <div class="stage-cols-head"><span>Rec</span><span>Sht</span><span>Ret</span></div>`;
       body.appendChild(sub);
+
+      const items = Array.isArray(job.items) ? job.items : [];
+
+      if (isEditor) {
+        sub.querySelectorAll('.stage-col-btn').forEach(colBtn => {
+          colBtn.addEventListener('click', () => {
+            const field = colBtn.dataset.col;
+            if (!items.length) return;
+            const allChecked = items.every(i => Boolean(i[field]));
+            items.forEach(i => { i[field] = !allChecked; });
+            syncAutoDone(job);
+            renderAll();
+            persistJobs();
+          });
+        });
+      }
 
       const rowsWrap = document.createElement('div');
       rowsWrap.className = 'item-rows';
-      const items = Array.isArray(job.items) ? job.items : [];
 
       items.forEach(item => {
         const row = document.createElement('div');
@@ -446,6 +488,7 @@
           if (isEditor) {
             btn.addEventListener('click', () => {
               item[field] = !item[field];
+              syncAutoDone(job);
               renderAll();
               persistJobs();
             });
@@ -619,13 +662,44 @@
     persistJobs();
   });
 
+  let lastDeleted = null;
+  let undoTimer = null;
+  const undoToastEl = document.getElementById('undo-toast');
+  const undoTextEl = document.getElementById('undo-toast-text');
+
+  function showUndoToast(job, index) {
+    lastDeleted = { job, index };
+    undoTextEl.textContent = `Deleted "${job.title}"`;
+    undoToastEl.classList.remove('hidden');
+    clearTimeout(undoTimer);
+    undoTimer = setTimeout(() => {
+      undoToastEl.classList.add('hidden');
+      lastDeleted = null;
+    }, 5000);
+  }
+
+  document.getElementById('btn-undo-delete').addEventListener('click', () => {
+    if (!lastDeleted) return;
+    clearTimeout(undoTimer);
+    const { job, index } = lastDeleted;
+    lastDeleted = null;
+    undoToastEl.classList.add('hidden');
+    jobs.splice(Math.min(index, jobs.length), 0, job);
+    selectedJobId = job.id;
+    renderAll();
+    persistJobs();
+  });
+
   document.getElementById('btn-delete-job').addEventListener('click', () => {
     if (!editingJobId) return;
-    jobs = jobs.filter(j => j.id !== editingJobId);
+    const idx = jobs.findIndex(j => j.id === editingJobId);
+    if (idx < 0) return;
+    const [removed] = jobs.splice(idx, 1);
     selectedJobId = jobs[0]?.id || null;
     closeJobEditor();
     renderAll();
     persistJobs();
+    showUndoToast(removed, idx);
   });
 
   document.getElementById('btn-extend-day').addEventListener('click', () => {
@@ -918,11 +992,28 @@
   });
 
   // =========================================================================
-  // BOOTSTRAP
+  // BOOTSTRAP & LIVE AUTO-REFRESH FOR VIEW-ONLY COLLEAGUES
   // =========================================================================
+  async function refreshFromServer() {
+    if (document.visibilityState !== 'visible') return;
+    try {
+      const res = await fetch('/api/state', { headers: apiHeaders(), cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const nextJobs = Array.isArray(data.jobs) ? data.jobs : [];
+      if (JSON.stringify(nextJobs) !== JSON.stringify(jobs)) {
+        jobs = nextJobs;
+        if (selectedJobId && !jobs.some(j => j.id === selectedJobId)) {
+          selectedJobId = jobs[0]?.id || null;
+        }
+        renderAll();
+      }
+    } catch {}
+  }
+
   async function init() {
     try {
-      const res = await fetch('/api/state', { headers: apiHeaders() });
+      const res = await fetch('/api/state', { headers: apiHeaders(), cache: 'no-store' });
       const data = await res.json();
       jobs = Array.isArray(data.jobs) ? data.jobs : [];
       role = data.role || 'viewer';
@@ -930,6 +1021,14 @@
       const active = jobs.find(isJobActiveToday) || jobs.find(j => j.status === 'Ongoing') || jobs[0];
       selectedJobId = active ? active.id : null;
       renderAll();
+
+      // Keep colleague View-Only sessions live automatically
+      if (role === 'viewer') {
+        setInterval(refreshFromServer, 30000);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') refreshFromServer();
+        });
+      }
     } catch (err) {
       console.error('Failed to load Job Calendar state:', err);
     }
