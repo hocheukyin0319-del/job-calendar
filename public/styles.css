@@ -239,6 +239,7 @@ html, body {
   padding: 2px 0 4px;
   touch-action: pan-y;
   user-select: none;
+  overflow: hidden;
 }
 
 .cal-toolbar {

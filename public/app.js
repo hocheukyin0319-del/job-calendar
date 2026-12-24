@@ -792,46 +792,119 @@
   document.getElementById('btn-copy-edit').addEventListener('click', () => copyInput('share-edit-url'));
 
   // =========================================================================
-  // NAVIGATION, FINGER SWIPE & THEME CONTROLS
+  // NAVIGATION, ANIMATED FINGER SWIPE & THEME CONTROLS
   // =========================================================================
-  function stepMonth(delta) {
-    viewMonth += delta;
-    if (viewMonth < 0) { viewMonth = 11; viewYear--; }
-    else if (viewMonth > 11) { viewMonth = 0; viewYear++; }
-    renderCalendar();
+  const calWeeksEl = document.getElementById('cal-weeks');
+  const calTitleEl = document.getElementById('cal-month-title');
+  let isAnimatingMonth = false;
+
+  function animateMonthSwitch(delta) {
+    if (isAnimatingMonth) return;
+    isAnimatingMonth = true;
+    const outX = delta > 0 ? '-32%' : '32%';
+    const inX = delta > 0 ? '26%' : '-26%';
+
+    calWeeksEl.style.transition = 'transform 140ms ease-out, opacity 140ms ease-out';
+    calWeeksEl.style.transform = `translate3d(${outX}, 0, 0)`;
+    calWeeksEl.style.opacity = '0';
+
+    if (calTitleEl) {
+      calTitleEl.style.transition = 'opacity 120ms ease-out';
+      calTitleEl.style.opacity = '0.35';
+    }
+
+    setTimeout(() => {
+      viewMonth += delta;
+      if (viewMonth < 0) { viewMonth = 11; viewYear--; }
+      else if (viewMonth > 11) { viewMonth = 0; viewYear++; }
+      renderCalendar();
+
+      calWeeksEl.style.transition = 'none';
+      calWeeksEl.style.transform = `translate3d(${inX}, 0, 0)`;
+      calWeeksEl.style.opacity = '0';
+      // Force reflow before animating in
+      void calWeeksEl.offsetWidth;
+
+      calWeeksEl.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out';
+      calWeeksEl.style.transform = 'translate3d(0, 0, 0)';
+      calWeeksEl.style.opacity = '1';
+
+      if (calTitleEl) {
+        calTitleEl.style.transition = 'opacity 200ms ease-out';
+        calTitleEl.style.opacity = '1';
+      }
+
+      setTimeout(() => {
+        calWeeksEl.style.transition = '';
+        calWeeksEl.style.transform = '';
+        calWeeksEl.style.opacity = '';
+        isAnimatingMonth = false;
+      }, 230);
+    }, 135);
   }
 
-  document.getElementById('btn-prev-month').addEventListener('click', () => stepMonth(-1));
-  document.getElementById('btn-next-month').addEventListener('click', () => stepMonth(1));
+  document.getElementById('btn-prev-month').addEventListener('click', () => animateMonthSwitch(-1));
+  document.getElementById('btn-next-month').addEventListener('click', () => animateMonthSwitch(1));
   document.getElementById('btn-today').addEventListener('click', () => {
     viewYear = now.getFullYear();
     viewMonth = now.getMonth();
     renderCalendar();
   });
 
-  // Finger swipe left/right on calendar block to change month
+  // Real-time finger drag + smooth slide animation on calendar block
   const calSection = document.querySelector('.cal-hollow');
   if (calSection) {
     let swipeStartX = 0;
     let swipeStartY = 0;
-    let swipeActive = false;
+    let swipeDx = 0;
+    let swipeMode = null; // null | 'horizontal' | 'vertical'
 
     calSection.addEventListener('touchstart', e => {
-      if (e.touches.length !== 1) return;
+      if (e.touches.length !== 1 || isAnimatingMonth) return;
       swipeStartX = e.touches[0].clientX;
       swipeStartY = e.touches[0].clientY;
-      swipeActive = true;
+      swipeDx = 0;
+      swipeMode = null;
+      calWeeksEl.style.transition = 'none';
     }, { passive: true });
 
-    calSection.addEventListener('touchend', e => {
-      if (!swipeActive || !e.changedTouches.length) return;
-      swipeActive = false;
-      const dx = e.changedTouches[0].clientX - swipeStartX;
-      const dy = e.changedTouches[0].clientY - swipeStartY;
-      if (Math.abs(dx) >= 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-        stepMonth(dx < 0 ? 1 : -1);
+    calSection.addEventListener('touchmove', e => {
+      if (e.touches.length !== 1 || isAnimatingMonth) return;
+      const dx = e.touches[0].clientX - swipeStartX;
+      const dy = e.touches[0].clientY - swipeStartY;
+
+      if (!swipeMode) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        swipeMode = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'horizontal' : 'vertical';
       }
+      if (swipeMode !== 'horizontal') return;
+
+      swipeDx = dx;
+      const damped = Math.max(-130, Math.min(130, dx * 0.72));
+      const fade = Math.max(0.45, 1 - Math.abs(damped) / 220);
+      calWeeksEl.style.transform = `translate3d(${damped}px, 0, 0)`;
+      calWeeksEl.style.opacity = String(fade);
     }, { passive: true });
+
+    const finishSwipe = () => {
+      if (swipeMode !== 'horizontal') {
+        swipeMode = null;
+        return;
+      }
+      swipeMode = null;
+      if (Math.abs(swipeDx) >= 48) {
+        animateMonthSwitch(swipeDx < 0 ? 1 : -1);
+      } else {
+        // Spring smoothly back to center
+        calWeeksEl.style.transition = 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease-out';
+        calWeeksEl.style.transform = 'translate3d(0, 0, 0)';
+        calWeeksEl.style.opacity = '1';
+      }
+      swipeDx = 0;
+    };
+
+    calSection.addEventListener('touchend', finishSwipe, { passive: true });
+    calSection.addEventListener('touchcancel', finishSwipe, { passive: true });
   }
   document.getElementById('btn-toggle-ongoing').addEventListener('click', () => {
     ongoingVisible = !ongoingVisible;
