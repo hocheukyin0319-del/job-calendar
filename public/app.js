@@ -57,13 +57,13 @@
     while (isWeekendDate(dt)) dt.setUTCDate(dt.getUTCDate() + 1);
     return toISO(dt);
   }
-  function getJobWorkingDates(startIso, workingDays) {
+  function getJobWorkingDates(startIso, workingDays, includeWeekends = false) {
     const dates = [];
     const cur = parseISO(startIso);
     const target = Math.max(1, Number(workingDays) || 1);
     let guard = 0;
     while (dates.length < target && guard < 150) {
-      if (!isWeekendDate(cur)) dates.push(toISO(cur));
+      if (includeWeekends || !isWeekendDate(cur)) dates.push(toISO(cur));
       cur.setUTCDate(cur.getUTCDate() + 1);
       guard++;
     }
@@ -75,8 +75,8 @@
   function getDelayDays(job) {
     return Math.max(0, (Number(job.days) || 1) - getOriginalDays(job));
   }
-  function formatRange(startIso, days) {
-    const dates = getJobWorkingDates(startIso, days);
+  function formatRange(startIso, days, includeWeekends = false) {
+    const dates = getJobWorkingDates(startIso, days, includeWeekends);
     if (dates.length === 0) return startIso;
     const s = parseISO(dates[0]);
     const e = parseISO(dates[dates.length - 1]);
@@ -122,7 +122,7 @@
   }
 
   function isJobActiveToday(job) {
-    const dates = getJobWorkingDates(job.startDate, job.days);
+    const dates = getJobWorkingDates(job.startDate, job.days, Boolean(job.includeWeekends));
     if (dates.length === 0) return false;
     return TODAY_ISO >= dates[0] && TODAY_ISO <= dates[dates.length - 1];
   }
@@ -174,10 +174,10 @@
     const isEditor = role === 'editor';
 
     weeks.forEach(week => {
-      // Collect per-job weekday segments (split into normal vs delayed/extended days)
+      // Collect per-job date segments (split into normal vs delayed/extended days)
       const jobRows = [];
       jobs.forEach(job => {
-        const allDates = getJobWorkingDates(job.startDate, job.days);
+        const allDates = getJobWorkingDates(job.startDate, job.days, Boolean(job.includeWeekends));
         const origDays = getOriginalDays(job);
         const normalSet = new Set(allDates.slice(0, origDays));
         const delaySet = new Set(allDates.slice(origDays));
@@ -219,7 +219,7 @@
         num.textContent = cell.day;
         cellEl.appendChild(num);
         if (isEditor) {
-          cellEl.addEventListener('click', () => openJobEditor(null, nextWeekdayISO(cell.iso)));
+          cellEl.addEventListener('click', () => openJobEditor(null, cell.iso));
         }
         cells.appendChild(cellEl);
       });
@@ -327,7 +327,7 @@
             ${escapeHtml(eyebrow)}
           </span>
           <span class="ongoing-title">${escapeHtml(job.title)}</span>
-          <span class="ongoing-meta">${formatRange(job.startDate, job.days)} · ${job.days}d${getDelayDays(job) > 0 ? ` <span class="delay-tag">(+${getDelayDays(job)}d)</span>` : ''} · ${s.label} retouched</span>
+          <span class="ongoing-meta">${formatRange(job.startDate, job.days, Boolean(job.includeWeekends))} · ${job.days}d${getDelayDays(job) > 0 ? ` <span class="delay-tag">(+${getDelayDays(job)}d)</span>` : ''} · ${s.label} retouched</span>
         </div>
       `;
       card.addEventListener('click', () => {
@@ -366,7 +366,7 @@
       // SIMPLE COUNT / PAX MODE (3 stages: Received, Shot, Retouched)
       const sub = document.createElement('div');
       sub.className = 'sheet-subbar';
-      sub.innerHTML = `<span>${formatRange(job.startDate, job.days)} · ${s.label} retouched</span><span>Count (${escapeHtml(job.unit || 'items')})</span>`;
+      sub.innerHTML = `<span>${formatRange(job.startDate, job.days, Boolean(job.includeWeekends))} · ${s.label} retouched</span><span>Count (${escapeHtml(job.unit || 'items')})</span>`;
       body.appendChild(sub);
 
       const stages = [
@@ -534,6 +534,9 @@
     document.getElementById('editor-heading').textContent = existing ? 'Edit / Extend Job' : 'Create New Job';
     document.getElementById('ed-title').value = existing ? existing.title : '';
     document.getElementById('ed-start').value = existing ? existing.startDate : defaultDate;
+    document.getElementById('ed-weekend').checked = existing
+      ? Boolean(existing.includeWeekends)
+      : isWeekendDate(parseISO(defaultDate));
     document.getElementById('ed-status').value = existing ? existing.status : 'Next Up';
     edDuration = existing ? existing.days : 2;
     edColor = existing ? existing.colorIdx : 2;
@@ -563,16 +566,19 @@
   document.getElementById('btn-save-job').addEventListener('click', () => {
     const title = document.getElementById('ed-title').value.trim() || 'Untitled Shoot';
     const startDate = document.getElementById('ed-start').value || TODAY_ISO;
+    const includeWeekends = Boolean(document.getElementById('ed-weekend').checked);
     const status = document.getElementById('ed-status').value;
     const totalCount = Math.max(1, Number(document.getElementById('ed-total').value) || 10);
     const unit = document.getElementById('ed-unit').value;
+    const resolvedStart = includeWeekends ? startDate : nextWeekdayISO(startDate);
 
     if (editingJobId) {
       const job = jobs.find(j => j.id === editingJobId);
       if (job) {
         if (job.originalDays == null) job.originalDays = job.days;
         job.title = title;
-        job.startDate = nextWeekdayISO(startDate);
+        job.startDate = resolvedStart;
+        job.includeWeekends = includeWeekends;
         job.days = edDuration;
         job.status = status;
         job.colorIdx = edColor;
@@ -585,13 +591,13 @@
       }
     } else {
       const newId = 'j' + Date.now();
-      const safeStart = nextWeekdayISO(startDate);
       jobs.push({
         id: newId,
         colorIdx: edColor,
         title,
         status,
-        startDate: safeStart,
+        startDate: resolvedStart,
+        includeWeekends,
         days: edDuration,
         originalDays: edDuration,
         mode: edMode,
@@ -603,7 +609,7 @@
           : []
       });
       selectedJobId = newId;
-      const dt = parseISO(safeStart);
+      const dt = parseISO(resolvedStart);
       viewYear = dt.getUTCFullYear();
       viewMonth = dt.getUTCMonth();
     }
@@ -786,23 +792,47 @@
   document.getElementById('btn-copy-edit').addEventListener('click', () => copyInput('share-edit-url'));
 
   // =========================================================================
-  // NAVIGATION & THEME CONTROLS
+  // NAVIGATION, FINGER SWIPE & THEME CONTROLS
   // =========================================================================
-  document.getElementById('btn-prev-month').addEventListener('click', () => {
-    viewMonth--;
+  function stepMonth(delta) {
+    viewMonth += delta;
     if (viewMonth < 0) { viewMonth = 11; viewYear--; }
+    else if (viewMonth > 11) { viewMonth = 0; viewYear++; }
     renderCalendar();
-  });
-  document.getElementById('btn-next-month').addEventListener('click', () => {
-    viewMonth++;
-    if (viewMonth > 11) { viewMonth = 0; viewYear++; }
-    renderCalendar();
-  });
+  }
+
+  document.getElementById('btn-prev-month').addEventListener('click', () => stepMonth(-1));
+  document.getElementById('btn-next-month').addEventListener('click', () => stepMonth(1));
   document.getElementById('btn-today').addEventListener('click', () => {
     viewYear = now.getFullYear();
     viewMonth = now.getMonth();
     renderCalendar();
   });
+
+  // Finger swipe left/right on calendar block to change month
+  const calSection = document.querySelector('.cal-hollow');
+  if (calSection) {
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeActive = false;
+
+    calSection.addEventListener('touchstart', e => {
+      if (e.touches.length !== 1) return;
+      swipeStartX = e.touches[0].clientX;
+      swipeStartY = e.touches[0].clientY;
+      swipeActive = true;
+    }, { passive: true });
+
+    calSection.addEventListener('touchend', e => {
+      if (!swipeActive || !e.changedTouches.length) return;
+      swipeActive = false;
+      const dx = e.changedTouches[0].clientX - swipeStartX;
+      const dy = e.changedTouches[0].clientY - swipeStartY;
+      if (Math.abs(dx) >= 45 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        stepMonth(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+  }
   document.getElementById('btn-toggle-ongoing').addEventListener('click', () => {
     ongoingVisible = !ongoingVisible;
     renderHeader();
