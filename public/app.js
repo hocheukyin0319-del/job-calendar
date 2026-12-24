@@ -48,17 +48,41 @@
     const d = String(date.getUTCDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
-  function addDays(iso, delta) {
+  function isWeekendDate(date) {
+    const d = date.getUTCDay();
+    return d === 0 || d === 6; // Sunday or Saturday
+  }
+  function nextWeekdayISO(iso) {
     const dt = parseISO(iso);
-    dt.setUTCDate(dt.getUTCDate() + delta);
+    while (isWeekendDate(dt)) dt.setUTCDate(dt.getUTCDate() + 1);
     return toISO(dt);
   }
+  function getJobWorkingDates(startIso, workingDays) {
+    const dates = [];
+    const cur = parseISO(startIso);
+    const target = Math.max(1, Number(workingDays) || 1);
+    let guard = 0;
+    while (dates.length < target && guard < 150) {
+      if (!isWeekendDate(cur)) dates.push(toISO(cur));
+      cur.setUTCDate(cur.getUTCDate() + 1);
+      guard++;
+    }
+    return dates;
+  }
+  function getOriginalDays(job) {
+    return Math.max(1, Number(job.originalDays ?? job.days) || 1);
+  }
+  function getDelayDays(job) {
+    return Math.max(0, (Number(job.days) || 1) - getOriginalDays(job));
+  }
   function formatRange(startIso, days) {
-    const s = parseISO(startIso);
-    const e = parseISO(addDays(startIso, days - 1));
+    const dates = getJobWorkingDates(startIso, days);
+    if (dates.length === 0) return startIso;
+    const s = parseISO(dates[0]);
+    const e = parseISO(dates[dates.length - 1]);
     const sm = SHORT_MONTHS[s.getUTCMonth()], sd = s.getUTCDate();
     const em = SHORT_MONTHS[e.getUTCMonth()], ed = e.getUTCDate();
-    if (days === 1) return `${sm} ${sd}`;
+    if (dates.length === 1) return `${sm} ${sd}`;
     if (sm === em) return `${sm} ${sd}–${ed}`;
     return `${sm} ${sd}–${em} ${ed}`;
   }
@@ -98,8 +122,9 @@
   }
 
   function isJobActiveToday(job) {
-    const end = addDays(job.startDate, job.days - 1);
-    return TODAY_ISO >= job.startDate && TODAY_ISO <= end;
+    const dates = getJobWorkingDates(job.startDate, job.days);
+    if (dates.length === 0) return false;
+    return TODAY_ISO >= dates[0] && TODAY_ISO <= dates[dates.length - 1];
   }
 
   function buildMonthWeeks(year, month) {
@@ -149,32 +174,38 @@
     const isEditor = role === 'editor';
 
     weeks.forEach(week => {
-      const wStart = week[0].iso;
-      const wEnd = week[6].iso;
-
-      const segments = [];
+      // Collect per-job weekday segments (split into normal vs delayed/extended days)
+      const jobRows = [];
       jobs.forEach(job => {
-        const jStart = job.startDate;
-        const jEnd = addDays(job.startDate, job.days - 1);
-        if (jEnd >= wStart && jStart <= wEnd) {
-          const segStart = jStart > wStart ? jStart : wStart;
-          const segEnd = jEnd < wEnd ? jEnd : wEnd;
-          const colStart = week.findIndex(c => c.iso === segStart) + 1;
-          const colEnd = week.findIndex(c => c.iso === segEnd) + 1;
-          if (colStart > 0 && colEnd >= colStart) {
-            segments.push({
-              job,
-              colStart,
-              span: colEnd - colStart + 1,
-              isStart: segStart === jStart
-            });
-          }
-        }
+        const allDates = getJobWorkingDates(job.startDate, job.days);
+        const origDays = getOriginalDays(job);
+        const normalSet = new Set(allDates.slice(0, origDays));
+        const delaySet = new Set(allDates.slice(origDays));
+        const firstDate = allDates[0];
+
+        const normCols = [];
+        const delayCols = [];
+        week.forEach((cell, idx) => {
+          const col = idx + 1;
+          if (normalSet.has(cell.iso)) normCols.push(col);
+          else if (delaySet.has(cell.iso)) delayCols.push(col);
+        });
+
+        if (normCols.length === 0 && delayCols.length === 0) return;
+
+        jobRows.push({
+          job,
+          normStart: normCols.length ? normCols[0] : null,
+          normSpan: normCols.length ? (normCols[normCols.length - 1] - normCols[0] + 1) : 0,
+          delayStart: delayCols.length ? delayCols[0] : null,
+          delaySpan: delayCols.length ? (delayCols[delayCols.length - 1] - delayCols[0] + 1) : 0,
+          isFirstWeek: week.some(c => c.iso === firstDate)
+        });
       });
 
       const weekEl = document.createElement('div');
       weekEl.className = 'cal-week';
-      const rowHeight = segments.length > 1 ? 74 : 54;
+      const rowHeight = jobRows.length > 1 ? 74 : 54;
 
       const cells = document.createElement('div');
       cells.className = 'cal-cells';
@@ -188,34 +219,56 @@
         num.textContent = cell.day;
         cellEl.appendChild(num);
         if (isEditor) {
-          cellEl.addEventListener('click', () => openJobEditor(null, cell.iso));
+          cellEl.addEventListener('click', () => openJobEditor(null, nextWeekdayISO(cell.iso)));
         }
         cells.appendChild(cellEl);
       });
       weekEl.appendChild(cells);
 
-      if (segments.length > 0) {
+      if (jobRows.length > 0) {
         const barsEl = document.createElement('div');
         barsEl.className = 'cal-bars';
-        segments.forEach(seg => {
+
+        jobRows.forEach(seg => {
           const j = seg.job;
           const s = getJobStats(j);
+          const delayDays = getDelayDays(j);
+          const isSelected = j.id === selectedJobId;
           const barRow = document.createElement('div');
           barRow.className = 'cal-bar-row';
 
-          const btn = document.createElement('button');
-          btn.style.gridColumn = `${seg.colStart} / span ${seg.span}`;
-          btn.className = `job-bar j-color-${j.colorIdx}${j.id === selectedJobId ? ' is-selected' : ''}`;
-          btn.innerHTML = `
-            <span class="job-bar-title">${seg.isStart ? escapeHtml(j.title) : '↳ ' + escapeHtml(j.title)}</span>
-            <span class="job-bar-meta">${j.days}d · ${s.done}/${s.total}</span>
-          `;
-          btn.addEventListener('click', e => {
+          const selectJob = e => {
             e.stopPropagation();
             selectedJobId = j.id;
             renderAll();
-          });
-          barRow.appendChild(btn);
+          };
+
+          const adjacentInWeek = seg.normStart && seg.delayStart && (seg.normStart + seg.normSpan === seg.delayStart);
+
+          if (seg.normStart) {
+            const btn = document.createElement('button');
+            btn.style.gridColumn = `${seg.normStart} / span ${seg.normSpan}`;
+            btn.className = `job-bar j-color-${j.colorIdx}${isSelected ? ' is-selected' : ''}${adjacentInWeek ? ' join-right' : ''}`;
+            btn.innerHTML = `
+              <span class="job-bar-title">${seg.isFirstWeek ? escapeHtml(j.title) : '↳ ' + escapeHtml(j.title)}</span>
+              <span class="job-bar-meta">${j.days}d · ${s.done}/${s.total}</span>
+            `;
+            btn.addEventListener('click', selectJob);
+            barRow.appendChild(btn);
+          }
+
+          if (seg.delayStart) {
+            const dBtn = document.createElement('button');
+            dBtn.style.gridColumn = `${seg.delayStart} / span ${seg.delaySpan}`;
+            dBtn.className = `job-bar job-bar-delay${isSelected ? ' is-selected' : ''}${adjacentInWeek ? ' join-left' : ''}`;
+            dBtn.title = `Extended / delayed by +${delayDays} working day(s)`;
+            dBtn.innerHTML = adjacentInWeek
+              ? `<span class="job-bar-meta">+${delayDays}d</span>`
+              : `<span class="job-bar-title">↳ ${escapeHtml(j.title)}</span><span class="job-bar-meta">+${delayDays}d</span>`;
+            dBtn.addEventListener('click', selectJob);
+            barRow.appendChild(dBtn);
+          }
+
           barsEl.appendChild(barRow);
         });
         weekEl.appendChild(barsEl);
@@ -274,7 +327,7 @@
             ${escapeHtml(eyebrow)}
           </span>
           <span class="ongoing-title">${escapeHtml(job.title)}</span>
-          <span class="ongoing-meta">${formatRange(job.startDate, job.days)} · ${job.days} days · ${s.label} retouched</span>
+          <span class="ongoing-meta">${formatRange(job.startDate, job.days)} · ${job.days}d${getDelayDays(job) > 0 ? ` <span class="delay-tag">(+${getDelayDays(job)}d)</span>` : ''} · ${s.label} retouched</span>
         </div>
       `;
       card.addEventListener('click', () => {
@@ -300,10 +353,13 @@
     selectedJobId = job.id;
     const isEditor = role === 'editor';
     const s = getJobStats(job);
+    const delayDays = getDelayDays(job);
 
     document.getElementById('sheet-dot').style.background = `var(--j${job.colorIdx}-bar)`;
     document.getElementById('sheet-title').textContent = job.title;
-    document.getElementById('sheet-days').textContent = `${job.days}d`;
+    document.getElementById('sheet-days').innerHTML = delayDays > 0
+      ? `${job.days}d<span class="delay-tag">+${delayDays}</span>`
+      : `${job.days}d`;
     body.innerHTML = '';
 
     if (job.mode === 'count') {
@@ -514,8 +570,9 @@
     if (editingJobId) {
       const job = jobs.find(j => j.id === editingJobId);
       if (job) {
+        if (job.originalDays == null) job.originalDays = job.days;
         job.title = title;
-        job.startDate = startDate;
+        job.startDate = nextWeekdayISO(startDate);
         job.days = edDuration;
         job.status = status;
         job.colorIdx = edColor;
@@ -528,13 +585,15 @@
       }
     } else {
       const newId = 'j' + Date.now();
+      const safeStart = nextWeekdayISO(startDate);
       jobs.push({
         id: newId,
         colorIdx: edColor,
         title,
         status,
-        startDate,
+        startDate: safeStart,
         days: edDuration,
+        originalDays: edDuration,
         mode: edMode,
         unit,
         totalCount,
@@ -544,7 +603,7 @@
           : []
       });
       selectedJobId = newId;
-      const dt = parseISO(startDate);
+      const dt = parseISO(safeStart);
       viewYear = dt.getUTCFullYear();
       viewMonth = dt.getUTCMonth();
     }
@@ -566,6 +625,7 @@
   document.getElementById('btn-extend-day').addEventListener('click', () => {
     const job = jobs.find(j => j.id === selectedJobId);
     if (job && job.days < 31) {
+      if (job.originalDays == null) job.originalDays = job.days;
       job.days += 1;
       renderAll();
       persistJobs();
@@ -574,6 +634,7 @@
   document.getElementById('btn-shrink-day').addEventListener('click', () => {
     const job = jobs.find(j => j.id === selectedJobId);
     if (job && job.days > 1) {
+      if (job.originalDays == null) job.originalDays = job.days;
       job.days -= 1;
       renderAll();
       persistJobs();

@@ -4,10 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 8080;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
+
+const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
+const GCP_PROJECT = process.env.GCP_PROJECT_ID || 'nodal-aspect-bdrm3';
+const FIRESTORE_DB = process.env.FIRESTORE_DATABASE_ID || 'job-calendar-db';
+const FIRESTORE_DOC_URL = `https://firestore.googleapis.com/v1/projects/${GCP_PROJECT}/databases/${FIRESTORE_DB}/documents/app_state/calendar`;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -28,6 +33,7 @@ function createDefaultJobs() {
       status: 'Done',
       startDate: '2026-12-08',
       days: 4,
+      originalDays: 4,
       mode: 'detailed',
       unit: 'items',
       totalCount: 4,
@@ -46,6 +52,7 @@ function createDefaultJobs() {
       status: 'Ongoing',
       startDate: '2026-12-16',
       days: 4,
+      originalDays: 4,
       mode: 'count',
       unit: 'items',
       totalCount: 24,
@@ -59,6 +66,7 @@ function createDefaultJobs() {
       status: 'Ongoing',
       startDate: '2026-12-21',
       days: 4,
+      originalDays: 4,
       mode: 'detailed',
       unit: 'items',
       totalCount: 5,
@@ -78,6 +86,7 @@ function createDefaultJobs() {
       status: 'Next Up',
       startDate: '2026-12-28',
       days: 3,
+      originalDays: 3,
       mode: 'count',
       unit: 'pax',
       totalCount: 30,
@@ -87,25 +96,106 @@ function createDefaultJobs() {
   ];
 }
 
-function loadStore() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(STORE_PATH)) {
-    const initial = {
+// ============================================================================
+// FIRESTORE ENTERPRISE REST PERSISTENCE (Cloud Run ADC) + LOCAL JSON FALLBACK
+// ============================================================================
+let cachedToken = { token: null, expiresAt: 0 };
+
+async function getMetadataAccessToken() {
+  if (cachedToken.token && Date.now() < cachedToken.expiresAt) {
+    return cachedToken.token;
+  }
+  const resp = await fetch(
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+    { headers: { 'Metadata-Flavor': 'Google' } }
+  );
+  if (!resp.ok) throw new Error(`Metadata token error: ${resp.status}`);
+  const data = await resp.json();
+  cachedToken = {
+    token: data.access_token,
+    expiresAt: Date.now() + Math.max(60, (data.expires_in || 300) - 60) * 1000
+  };
+  return cachedToken.token;
+}
+
+async function firestoreLoad() {
+  const token = await getMetadataAccessToken();
+  const resp = await fetch(FIRESTORE_DOC_URL, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error(`Firestore read failed: ${resp.status} ${await resp.text()}`);
+  const doc = await resp.json();
+  const raw = doc.fields?.payload?.stringValue;
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function firestoreSave(data) {
+  const token = await getMetadataAccessToken();
+  const resp = await fetch(FIRESTORE_DOC_URL, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      fields: {
+        payload: { stringValue: JSON.stringify(data) },
+        updatedAt: { stringValue: new Date().toISOString() }
+      }
+    })
+  });
+  if (!resp.ok) throw new Error(`Firestore write failed: ${resp.status} ${await resp.text()}`);
+}
+
+let store = null;
+
+async function initStore() {
+  if (IS_CLOUD_RUN) {
+    const existing = await firestoreLoad();
+    if (existing && existing.editToken && existing.viewToken) {
+      store = existing;
+      console.log('Loaded Job Calendar state from Firestore Enterprise.');
+      return;
+    }
+    store = {
       editToken: crypto.randomBytes(10).toString('hex'),
       viewToken: crypto.randomBytes(10).toString('hex'),
       jobs: createDefaultJobs()
     };
-    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2));
-    return initial;
+    await firestoreSave(store);
+    console.log(`Seeded Firestore Job Calendar. editPath=/?edit=${store.editToken} viewPath=/?view=${store.viewToken}`);
+    return;
   }
-  return JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+
+  // Local fallback
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(STORE_PATH)) {
+    store = {
+      editToken: crypto.randomBytes(10).toString('hex'),
+      viewToken: crypto.randomBytes(10).toString('hex'),
+      jobs: createDefaultJobs()
+    };
+    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2));
+  } else {
+    store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+  }
 }
 
-function saveStore(data) {
-  fs.writeFileSync(STORE_PATH, JSON.stringify(data, null, 2));
+async function saveStore(data) {
+  store = data;
+  if (IS_CLOUD_RUN) {
+    await firestoreSave(store);
+  } else {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2));
+  }
 }
 
-let store = loadStore();
+async function ensureStoreLoaded() {
+  if (!store) await initStore();
+  return store;
+}
 
 // ============================================================================
 // NATIVE ZERO-DEPENDENCY .XLSX (ZIP + XML) & .CSV PARSER
@@ -127,7 +217,6 @@ function decodeXmlEntities(str) {
 }
 
 function unzipEntries(buf) {
-  // Find End of Central Directory (EOCD) signature 0x06054b50
   let eocd = -1;
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
     if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
@@ -291,13 +380,14 @@ function rowsToItems(rows) {
 // ============================================================================
 // HTTP SERVER
 // ============================================================================
-function getRole(req, urlObj) {
+function getRole(req, urlObj, st) {
   const editToken = req.headers['x-edit-token'] || urlObj.searchParams.get('edit');
   const viewToken = req.headers['x-view-token'] || urlObj.searchParams.get('view');
-  if (editToken && editToken === store.editToken) return 'editor';
-  if (viewToken && viewToken === store.viewToken) return 'viewer';
-  if (!editToken && !viewToken) return 'editor';
-  return 'viewer';
+  if (editToken && editToken === st.editToken) return 'editor';
+  if (viewToken && viewToken === st.viewToken) return 'viewer';
+  // On Cloud Run, bare URL defaults to strict View-Only so colleagues can never edit
+  if (IS_CLOUD_RUN) return 'viewer';
+  return 'editor';
 }
 
 function sendJson(res, status, obj) {
@@ -334,58 +424,58 @@ const server = http.createServer(async (req, res) => {
   const pathname = urlObj.pathname;
 
   try {
-    // API: GET /api/state
-    if (req.method === 'GET' && pathname === '/api/state') {
-      const role = getRole(req, urlObj);
-      const payload = {
-        role,
-        jobs: store.jobs,
-        shareLinks: { viewPath: `/?view=${store.viewToken}` }
-      };
-      if (role === 'editor') payload.shareLinks.editPath = `/?edit=${store.editToken}`;
-      return sendJson(res, 200, payload);
-    }
+    if (pathname.startsWith('/api/')) {
+      const st = await ensureStoreLoaded();
 
-    // API: PUT /api/jobs
-    if (req.method === 'PUT' && pathname === '/api/jobs') {
-      if (getRole(req, urlObj) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot edit.' });
-      const body = await readJsonBody(req);
-      if (!Array.isArray(body.jobs)) return sendJson(res, 400, { error: 'jobs must be an array' });
-      store.jobs = body.jobs;
-      saveStore(store);
-      return sendJson(res, 200, { ok: true, count: store.jobs.length });
-    }
-
-    // API: POST /api/upload-sheet
-    if (req.method === 'POST' && pathname === '/api/upload-sheet') {
-      if (getRole(req, urlObj) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot upload.' });
-      const { filename, base64 } = await readJsonBody(req);
-      if (!base64) return sendJson(res, 400, { error: 'Missing file content' });
-      const buf = Buffer.from(base64, 'base64');
-      const isZip = buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b;
-      const rows = isZip ? parseXlsxBufferToRows(buf) : parseCsvTextToRows(buf.toString('utf8'));
-      const items = rowsToItems(rows);
-      if (items.length === 0) return sendJson(res, 400, { error: 'No items detected in spreadsheet.' });
-      const suggestedTitle = (filename || 'Imported Job').replace(/\.[^/.]+$/, '');
-      return sendJson(res, 200, { ok: true, items, suggestedTitle });
-    }
-
-    // API: POST /api/sync-gsheet
-    if (req.method === 'POST' && pathname === '/api/sync-gsheet') {
-      if (getRole(req, urlObj) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot sync.' });
-      const { url } = await readJsonBody(req);
-      const idMatch = String(url || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-      if (!idMatch) return sendJson(res, 400, { error: 'Invalid Google Sheet URL.' });
-      const gidMatch = String(url).match(/[?&#]gid=([0-9]+)/);
-      const exportUrl = `https://docs.google.com/spreadsheets/d/${idMatch[1]}/export?format=csv&gid=${gidMatch ? gidMatch[1] : '0'}`;
-      const resp = await fetch(exportUrl);
-      if (!resp.ok) {
-        return sendJson(res, 400, { error: 'Could not read Google Sheet. Ensure sharing is "Anyone with the link can view".' });
+      if (req.method === 'GET' && pathname === '/api/state') {
+        const role = getRole(req, urlObj, st);
+        const payload = {
+          role,
+          jobs: st.jobs,
+          shareLinks: { viewPath: `/?view=${st.viewToken}` }
+        };
+        if (role === 'editor') payload.shareLinks.editPath = `/?edit=${st.editToken}`;
+        return sendJson(res, 200, payload);
       }
-      const csvText = await resp.text();
-      const items = rowsToItems(parseCsvTextToRows(csvText));
-      if (items.length === 0) return sendJson(res, 400, { error: 'No items found in Google Sheet.' });
-      return sendJson(res, 200, { ok: true, items, suggestedTitle: 'Google Sheet Job' });
+
+      if (req.method === 'PUT' && pathname === '/api/jobs') {
+        if (getRole(req, urlObj, st) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot edit.' });
+        const body = await readJsonBody(req);
+        if (!Array.isArray(body.jobs)) return sendJson(res, 400, { error: 'jobs must be an array' });
+        st.jobs = body.jobs;
+        await saveStore(st);
+        return sendJson(res, 200, { ok: true, count: st.jobs.length });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/upload-sheet') {
+        if (getRole(req, urlObj, st) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot upload.' });
+        const { filename, base64 } = await readJsonBody(req);
+        if (!base64) return sendJson(res, 400, { error: 'Missing file content' });
+        const buf = Buffer.from(base64, 'base64');
+        const isZip = buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b;
+        const rows = isZip ? parseXlsxBufferToRows(buf) : parseCsvTextToRows(buf.toString('utf8'));
+        const items = rowsToItems(rows);
+        if (items.length === 0) return sendJson(res, 400, { error: 'No items detected in spreadsheet.' });
+        const suggestedTitle = (filename || 'Imported Job').replace(/\.[^/.]+$/, '');
+        return sendJson(res, 200, { ok: true, items, suggestedTitle });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sync-gsheet') {
+        if (getRole(req, urlObj, st) !== 'editor') return sendJson(res, 403, { error: 'View-only link cannot sync.' });
+        const { url } = await readJsonBody(req);
+        const idMatch = String(url || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+        if (!idMatch) return sendJson(res, 400, { error: 'Invalid Google Sheet URL.' });
+        const gidMatch = String(url).match(/[?&#]gid=([0-9]+)/);
+        const exportUrl = `https://docs.google.com/spreadsheets/d/${idMatch[1]}/export?format=csv&gid=${gidMatch ? gidMatch[1] : '0'}`;
+        const resp = await fetch(exportUrl);
+        if (!resp.ok) {
+          return sendJson(res, 400, { error: 'Could not read Google Sheet. Ensure sharing is "Anyone with the link can view".' });
+        }
+        const csvText = await resp.text();
+        const items = rowsToItems(parseCsvTextToRows(csvText));
+        if (items.length === 0) return sendJson(res, 400, { error: 'No items found in Google Sheet.' });
+        return sendJson(res, 200, { ok: true, items, suggestedTitle: 'Google Sheet Job' });
+      }
     }
 
     // Static files from public/
@@ -402,12 +492,12 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
   } catch (err) {
+    console.error('Request error:', err);
     sendJson(res, 500, { error: err.message || 'Internal server error' });
   }
 });
 
 server.listen(PORT, () => {
-  console.log(`Job Calendar running on http://localhost:${PORT}`);
-  console.log(`Editor link:    http://localhost:${PORT}/?edit=${store.editToken}`);
-  console.log(`Colleague link: http://localhost:${PORT}/?view=${store.viewToken}`);
+  console.log(`Job Calendar listening on port ${PORT} (Cloud Run: ${IS_CLOUD_RUN})`);
+  initStore().catch(err => console.error('Initial store load failed:', err));
 });

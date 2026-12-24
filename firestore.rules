@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All Firestore reads/writes are handled exclusively by the Cloud Run backend
+    // using server-side capability token enforcement (?edit= vs ?view=).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

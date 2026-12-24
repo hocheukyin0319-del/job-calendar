@@ -462,6 +462,59 @@ body[data-theme="light"] .cal-cell:nth-child(7) {
   font-weight: 600;
 }
 
+.job-bar.join-right {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-width: 0;
+}
+
+.job-bar.join-left {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+/* Highlighted segment for increased / delayed working days */
+.job-bar-delay {
+  background-color: #3D2508;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(251, 191, 36, 0.22) 0px,
+    rgba(251, 191, 36, 0.22) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+  border: 1px solid #F59E0B;
+  color: #FDE68A;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.32);
+  font-weight: 600;
+}
+
+body[data-theme="light"] .job-bar-delay {
+  background-color: #FEF3C7;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(217, 119, 6, 0.16) 0px,
+    rgba(217, 119, 6, 0.16) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+  border: 1px solid #D97706;
+  color: #92400E;
+  box-shadow: 0 0 8px rgba(217, 119, 6, 0.2);
+}
+
+.delay-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #FBBF24;
+  margin-left: 3px;
+}
+
+body[data-theme="light"] .delay-tag {
+  color: #B45309;
+}
+
 .job-bar-title {
   overflow: hidden;
   text-overflow: ellipsis;
